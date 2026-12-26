@@ -1,0 +1,90 @@
+app:
+  description: "NovaPay Fintech RAG Chatflow template (import into Dify Studio v1.21.1)"
+  icon: "🏦"
+  icon_background: "#E8F5E9"
+  mode: advanced-chat
+  name: "NovaPay Knowledge RAG Chatflow"
+  use_icon_as_answer_icon: false
+kind: app
+version: 0.1.5
+workflow:
+  environment_variables: []
+  features:
+    retriever_resource:
+      enabled: true
+  graph:
+    edges:
+      - id: start-to-retrieval
+        source: start-node
+        sourceHandle: source
+        target: knowledge-retrieval-node
+        targetHandle: target
+        type: custom
+      - id: retrieval-to-llm
+        source: knowledge-retrieval-node
+        sourceHandle: source
+        target: llm-node
+        targetHandle: target
+        type: custom
+      - id: llm-to-answer
+        source: llm-node
+        sourceHandle: source
+        target: answer-node
+        targetHandle: target
+        type: custom
+    nodes:
+      - id: start-node
+        data:
+          title: Start
+          type: start
+          variables: []
+        position:
+          x: 80
+          y: 260
+      - id: knowledge-retrieval-node
+        data:
+          title: Knowledge Retrieval
+          type: knowledge-retrieval
+          dataset_ids: []
+          query_variable_selector:
+            - sys
+            - query
+          retrieval_mode: multiple
+          multiple_retrieval_config:
+            reranking_enable: false
+            score_threshold: 0.25
+            top_k: 4
+        position:
+          x: 360
+          y: 260
+      - id: llm-node
+        data:
+          title: Grounded LLM
+          type: llm
+          context:
+            enabled: true
+            variable_selector:
+              - knowledge-retrieval-node
+              - result
+          model:
+            completion_params:
+              temperature: 0.1
+            mode: chat
+            name: gpt-4o-mini
+            provider: openai
+          prompt_template:
+            - role: system
+              text: "Answer strictly from {{#context#}}. Cite the exact policy or code ID. If the context does not contain the answer, say so clearly."
+            - role: user
+              text: "{{#sys.query#}}"
+        position:
+          x: 680
+          y: 260
+      - id: answer-node
+        data:
+          title: Answer
+          type: answer
+          answer: "{{#llm-node.text#}}"
+        position:
+          x: 1000
+          y: 260
