@@ -95,3 +95,7 @@ make test
   6. [privategpt-rag-example](https://github.com/AJackTi/privategpt-rag-example) (Air-Gapped Local RAG)
   7. **dify-rag-example** *(this repo — Enterprise Knowledge Pipeline & Chatflow)*
   8. [ragflow](https://github.com/AJackTi/ragflow) (Deep Document Understanding & Layout Parsing)
+
+## License
+
+[MIT](LICENSE)
