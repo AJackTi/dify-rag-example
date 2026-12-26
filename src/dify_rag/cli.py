@@ -36,10 +36,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_new = sub.add_parser("create-dataset", help="Create a new Dify Knowledge Base.")
     p_new.add_argument("--name", type=str, required=True)
 
-    p_up = sub.add_parser("upload", help="Upload documents into a Dify Dataset and check indexing status.")
+    p_up = sub.add_parser("upload", help="Upload documents into a Dify Dataset and wait for indexing to finish.")
     p_up.add_argument("--dataset-id", type=str, default=None)
     p_up.add_argument("--docs-dir", type=Path, default=None)
     p_up.add_argument("--file", type=Path, action="append", default=None)
+    p_up.add_argument("--wait-seconds", type=float, default=300.0, help="Maximum time to wait for each document to be indexed.")
 
     p_ret = sub.add_parser("retrieve", help="Run Dataset Hit Testing via POST /datasets/{id}/retrieve.")
     p_ret.add_argument("query", type=str)
@@ -137,12 +138,18 @@ def main(argv: list[str] | None = None) -> int:
                     paths = [resolve_safe_file(p, docs_dir, max_bytes=settings.max_upload_bytes) for p in args.file]
                 else:
                     paths = collect_safe_files(docs_dir, max_bytes=settings.max_upload_bytes)
+                failed = 0
                 for p in paths:
                     up = client.create_document_by_file(ds_id, p, base_dir=docs_dir)
-                    st = client.get_indexing_status(ds_id, up.batch) if up.batch else []
-                    status_label = st[0].get("indexing_status", up.indexing_status) if st else up.indexing_status
+                    statuses = client.wait_for_indexing(ds_id, up.batch, timeout_seconds=args.wait_seconds)
+                    st = statuses[0] if statuses else {}
+                    status_label = st.get("indexing_status") or up.indexing_status
                     print(f"- {up.name} -> id={up.document_id} batch={up.batch} status={status_label}")
-                return 0
+                    if status_label != "completed":
+                        failed += 1
+                        reason = st.get("error") or f"not completed (status={status_label})"
+                        print(f"Error: indexing {up.name}: {reason}", file=sys.stderr)
+                return 1 if failed else 0
             if args.command == "retrieve":
                 ds_id = _require_dataset_id(args.dataset_id, settings.dataset_id)
                 hits = client.retrieve(
@@ -161,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
                         args.query,
                         conversation_id=args.conversation_id,
                         on_token=lambda tok: print(tok, end="", flush=True),
+                        on_replace=lambda text: print(f"\n[answer replaced by moderation]\n{text}", end="", flush=True),
                     )
                     print()
                 else:

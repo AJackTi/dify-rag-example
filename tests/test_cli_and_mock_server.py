@@ -42,7 +42,7 @@ def test_cli_demo_offline_and_subcommands_end_to_end(monkeypatch, tmp_path, caps
     assert "NovaPay" in out
     assert "completed" in out
     assert "CBK-4855" in out
-    assert "retriever_resources" in out or "chargeback_sop.md" in out
+    assert "- #1 chargeback_sop.md" in out  # a real citation row, not only the printed heading
 
     with MockDifyServer() as srv:
         monkeypatch.setenv("DIFY_BASE_URL", srv.base_url)

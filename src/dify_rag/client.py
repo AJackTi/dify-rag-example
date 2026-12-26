@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -12,10 +14,12 @@ from urllib.parse import quote
 
 import httpx
 
-from dify_rag.config import Settings
+from dify_rag.config import Settings, is_loopback_url
 from dify_rag.files import mime_type_for, resolve_safe_file
 
 _BEARER_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
+_SSE_EOL_RE = re.compile(r"\r\n|\n|\r")
+_TERMINAL_INDEXING_STATUSES = frozenset({"completed", "error", "paused"})
 _VALID_SEARCH_METHODS = frozenset({"semantic_search", "full_text_search", "hybrid_search"})
 
 
@@ -98,6 +102,22 @@ def _parse_retriever_resources(raw: Any) -> list[RetrieverResource]:
     return out
 
 
+def _iter_sse_lines(chunks: Iterable[str]) -> Iterator[str]:
+    r"""Split SSE text on \n, \r\n or \r only.
+
+    `httpx.Response.iter_lines()` also splits on characters such as U+2028, which are legal inside JSON.
+    """
+    buffer = ""
+    for chunk in chunks:
+        buffer += chunk
+        # A trailing \r may be the first half of a \r\n, so keep it for the next chunk.
+        held = "\r" if buffer.endswith("\r") else ""
+        *lines, rest = _SSE_EOL_RE.split(buffer.removesuffix("\r"))
+        yield from lines
+        buffer = rest + held
+    yield from _SSE_EOL_RE.split(buffer)
+
+
 class DifyClient:
     """Synchronous dual-key client for Dify v1.21.1 Dataset & Chatflow Service APIs."""
 
@@ -114,6 +134,8 @@ class DifyClient:
             else httpx.Client(
                 base_url=settings.base_url,
                 timeout=httpx.Timeout(settings.timeout_seconds),
+                # Loopback traffic must never be sent to a proxy; remote hosts keep the user's proxy.
+                trust_env=not is_loopback_url(settings.base_url),
             )
         )
 
@@ -196,20 +218,27 @@ class DifyClient:
 
     # --- Knowledge Base (Dataset API — uses DIFY_DATASET_API_KEY) ---
 
-    def list_datasets(self, *, page: int = 1, limit: int = 20) -> list[DatasetSummary]:
-        data = self._request_json(
-            "GET", "/datasets", key_scope="dataset", params={"page": page, "limit": limit}
-        )
-        items = data.get("data", []) if isinstance(data, dict) else []
-        return [
-            DatasetSummary(
-                id=str(item.get("id") or ""),
-                name=str(item.get("name") or ""),
-                document_count=int(item.get("document_count") or 0),
+    def list_datasets(self, *, page_size: int = 100) -> list[DatasetSummary]:
+        """GET /datasets — follow `has_more` until every page is read."""
+        out: list[DatasetSummary] = []
+        page = 1
+        while True:
+            data = self._request_json(
+                "GET", "/datasets", key_scope="dataset", params={"page": page, "limit": page_size}
             )
-            for item in items
-            if isinstance(item, dict)
-        ]
+            payload = data if isinstance(data, dict) else {}
+            items = [item for item in payload.get("data") or [] if isinstance(item, dict)]
+            out.extend(
+                DatasetSummary(
+                    id=str(item.get("id") or ""),
+                    name=str(item.get("name") or ""),
+                    document_count=int(item.get("document_count") or 0),
+                )
+                for item in items
+            )
+            if not items or not payload.get("has_more"):
+                return out
+            page += 1
 
     def create_dataset(
         self,
@@ -283,6 +312,24 @@ class DifyClient:
         data = self._request_json("GET", endpoint, key_scope="dataset")
         items = data.get("data", []) if isinstance(data, dict) else []
         return [item for item in items if isinstance(item, dict)]
+
+    def wait_for_indexing(
+        self,
+        dataset_id: str,
+        batch: str,
+        *,
+        timeout_seconds: float = 300.0,
+        poll_seconds: float = 2.0,
+    ) -> list[dict[str, Any]]:
+        """Poll indexing-status until every document is completed, error or paused, or time runs out."""
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            statuses = self.get_indexing_status(dataset_id, batch)
+            if statuses and all(s.get("indexing_status") in _TERMINAL_INDEXING_STATUSES for s in statuses):
+                return statuses
+            if not time.monotonic() < deadline:
+                return statuses
+            time.sleep(poll_seconds)
 
     def retrieve(
         self,
@@ -393,8 +440,12 @@ class DifyClient:
         inputs: dict[str, Any] | None = None,
         user: str | None = None,
         on_token: Callable[[str], None] | None = None,
+        on_replace: Callable[[str], None] | None = None,
     ) -> ChatResponse:
-        """POST /chat-messages (response_mode=streaming) — Dify SSE with retriever_resources."""
+        """POST /chat-messages (response_mode=streaming) — Dify SSE with retriever_resources.
+
+        `on_replace` receives the new full answer when output moderation withdraws the text already streamed.
+        """
         endpoint = "/chat-messages"
         body = self._chat_body(
             query, response_mode="streaming", conversation_id=conversation_id, inputs=inputs, user=user
@@ -434,8 +485,9 @@ class DifyClient:
                 final_msg_id = str(evt["message_id"])
             ev_type = str(evt.get("event") or "")
             if ev_type == "error":
+                reported = evt.get("status")
                 raise DifyAPIError(
-                    int(evt.get("status") or status_code),
+                    reported if isinstance(reported, int) else status_code,
                     endpoint,
                     self._redact(str(evt.get("message") or evt.get("code") or "SSE stream error")),
                 )
@@ -447,6 +499,11 @@ class DifyClient:
                         tokens.append(s)
                         if on_token is not None:
                             on_token(s)
+            elif ev_type == "message_replace":
+                replacement = str(evt.get("answer") or "")
+                tokens[:] = [replacement]
+                if on_replace is not None:
+                    on_replace(replacement)
             elif ev_type == "message_end":
                 saw_end = True
                 meta = evt.get("metadata") if isinstance(evt.get("metadata"), dict) else {}
@@ -465,7 +522,7 @@ class DifyClient:
                         endpoint,
                         f"Expected text/event-stream SSE response, got {ctype or 'unknown'}.",
                     )
-                for raw_line in resp.iter_lines():
+                for raw_line in _iter_sse_lines(resp.iter_text()):
                     if raw_line == "":
                         _dispatch(resp.status_code)
                         continue
@@ -493,13 +550,18 @@ class DifyClient:
             retriever_resources=resources,
         )
 
-    def list_conversations(self, *, user: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
-        resolved_user = (user or self.settings.user_id).strip()
-        data = self._request_json(
-            "GET", "/conversations", key_scope="app", params={"user": resolved_user, "limit": limit}
-        )
-        items = data.get("data", []) if isinstance(data, dict) else []
-        return [item for item in items if isinstance(item, dict)]
+    def list_conversations(self, *, user: str | None = None, page_size: int = 100) -> list[dict[str, Any]]:
+        """GET /conversations — follow `has_more` with the `last_id` cursor until every page is read."""
+        params: dict[str, Any] = {"user": (user or self.settings.user_id).strip(), "limit": page_size}
+        out: list[dict[str, Any]] = []
+        while True:
+            data = self._request_json("GET", "/conversations", key_scope="app", params=params)
+            payload = data if isinstance(data, dict) else {}
+            items = [item for item in payload.get("data") or [] if isinstance(item, dict)]
+            out.extend(items)
+            if not items or not payload.get("has_more") or not items[-1].get("id"):
+                return out
+            params["last_id"] = items[-1]["id"]
 
     def delete_conversation(self, conversation_id: str, *, user: str | None = None) -> bool:
         resolved_user = (user or self.settings.user_id).strip()

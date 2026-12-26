@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import os
 from dataclasses import dataclass, field
@@ -17,12 +18,33 @@ class ConfigError(ValueError):
     """Raised when Dify client configuration is invalid."""
 
 
+def is_loopback_url(url: str) -> bool:
+    """True when the URL host is `localhost` or a loopback IP address."""
+    host = urlparse(url).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _validate_base_url(raw: str) -> str:
     cleaned = raw.strip().rstrip("/")
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    # Never echo the raw value: a malformed URL may contain a password.
+    try:
+        parsed = urlparse(cleaned)
+        parsed.port  # raises ValueError when the port is not a valid number
+    except ValueError:
+        raise ConfigError("Invalid DIFY_BASE_URL: malformed host or port.") from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         raise ConfigError(
-            f"Invalid DIFY_BASE_URL={raw!r}. Must be an http:// or https:// URL with host."
+            "Invalid DIFY_BASE_URL. Must be an http:// or https:// URL with host and no embedded credentials."
         )
     return cleaned
 

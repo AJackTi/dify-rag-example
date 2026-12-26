@@ -1,4 +1,4 @@
-# Design Document: `dify-rag-example` (Project #7 of 8)
+# Design Document: `dify-rag-example` (Project #7 of 9)
 
 - **Date:** 2026-12-26
 - **Local Directory:** `<RAG-root>/dify-rag-example`
