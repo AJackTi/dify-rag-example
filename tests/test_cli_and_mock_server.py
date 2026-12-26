@@ -5,12 +5,20 @@ from dify_rag.cli import main
 from dify_rag.mock_server import MockDifyServer
 
 
-def test_mock_server_binds_loopback_and_closes_on_error():
+def test_mock_server_binds_loopback_enforces_dual_keys_and_closes_on_error():
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        MockDifyServer(host="0.0.0.0")
     port = 0
     with pytest.raises(RuntimeError, match="boom"):
-        with MockDifyServer() as srv:
+        with MockDifyServer(dataset_api_key="ds-key", app_api_key="app-key") as srv:
             assert srv.host == "127.0.0.1"
             port = srv.port
+            import httpx
+            # Wrong-scope key must be rejected with 401
+            r_wrong_ds = httpx.get(f"{srv.base_url}/datasets", headers={"Authorization": "Bearer app-key"})
+            assert r_wrong_ds.status_code == 401
+            r_wrong_app = httpx.get(f"{srv.base_url}/conversations", headers={"Authorization": "Bearer ds-key"})
+            assert r_wrong_app.status_code == 401
             raise RuntimeError("boom")
     with pytest.raises(OSError):
         socket.create_connection(("127.0.0.1", port), timeout=1)

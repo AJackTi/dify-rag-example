@@ -186,11 +186,19 @@ class _MockDifyState:
 class MockDifyServer:
     """Ephemeral loopback-only (127.0.0.1) Dify v1.21.1 simulator."""
 
-    def __init__(self, host: str = "127.0.0.1") -> None:
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        *,
+        dataset_api_key: str | None = None,
+        app_api_key: str | None = None,
+    ) -> None:
         if host != "127.0.0.1":
             raise ValueError("MockDifyServer must bind strictly to 127.0.0.1.")
         self.host = host
         self.port: int = 0
+        self.dataset_api_key = dataset_api_key
+        self.app_api_key = app_api_key
         self.state = _MockDifyState()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -205,10 +213,22 @@ class MockDifyServer:
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         state = self.state
+        expected_ds_key = self.dataset_api_key
+        expected_app_key = self.app_api_key
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 return
+
+            def _check_auth(self, scope: str) -> bool:
+                expected = expected_ds_key if scope == "dataset" else expected_app_key
+                if not expected:
+                    return True
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {expected}":
+                    self._send_json(401, {"code": "unauthorized", "message": f"Invalid {scope} API key"})
+                    return False
+                return True
 
             def _read_body(self) -> bytes | None:
                 raw_len = self.headers.get("Content-Length") or "0"
@@ -252,11 +272,15 @@ class MockDifyServer:
                 qs = parse_qs(parsed.query)
 
                 if path == "/v1/datasets":
+                    if not self._check_auth("dataset"):
+                        return
                     self._send_json(200, {"data": state.list_datasets()})
                     return
 
                 m_status = re.fullmatch(r"/v1/datasets/([^/]+)/documents/([^/]+)/indexing-status", path)
                 if m_status:
+                    if not self._check_auth("dataset"):
+                        return
                     batch_id = unquote(m_status.group(2))
                     with state.lock:
                         statuses = list(state.batches.get(batch_id, []))
@@ -264,6 +288,8 @@ class MockDifyServer:
                     return
 
                 if path == "/v1/conversations":
+                    if not self._check_auth("app"):
+                        return
                     user = qs.get("user", [""])[0]
                     with state.lock:
                         convs = [
@@ -278,11 +304,22 @@ class MockDifyServer:
 
             def do_DELETE(self) -> None:
                 path = urlparse(self.path).path
+                body = self._read_body()
+                if body is None:
+                    return
+                data = self._read_json(body)
+                if data is None:
+                    return
                 m_conv = re.fullmatch(r"/v1/conversations/([^/]+)", path)
                 if m_conv:
+                    if not self._check_auth("app"):
+                        return
                     conv_id = unquote(m_conv.group(1))
+                    req_user = str(data.get("user") or "").strip()
                     with state.lock:
-                        state.conversations.pop(conv_id, None)
+                        conv = state.conversations.get(conv_id)
+                        if conv is not None and (not req_user or conv["user"] == req_user):
+                            del state.conversations[conv_id]
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -295,6 +332,8 @@ class MockDifyServer:
                     return
 
                 if path == "/v1/datasets":
+                    if not self._check_auth("dataset"):
+                        return
                     data = self._read_json(body)
                     if data is None:
                         return
@@ -307,6 +346,8 @@ class MockDifyServer:
 
                 m_upload = re.fullmatch(r"/v1/datasets/([^/]+)/document/create-by-file", path)
                 if m_upload:
+                    if not self._check_auth("dataset"):
+                        return
                     ds_id = unquote(m_upload.group(1))
                     _, files = _parse_multipart(self.headers.get("Content-Type", ""), body)
                     if not files:
@@ -323,6 +364,8 @@ class MockDifyServer:
 
                 m_ret = re.fullmatch(r"/v1/datasets/([^/]+)/retrieve", path)
                 if m_ret:
+                    if not self._check_auth("dataset"):
+                        return
                     data = self._read_json(body)
                     if data is None:
                         return
@@ -344,6 +387,8 @@ class MockDifyServer:
                     return
 
                 if path == "/v1/chat-messages":
+                    if not self._check_auth("app"):
+                        return
                     data = self._read_json(body)
                     if data is None:
                         return

@@ -39,7 +39,7 @@ def test_dual_key_datasets_upload_status_retrieve_and_chat_sse(tmp_path):
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        auth_by_path[path] = request.headers.get("Authorization", "")
+        auth_by_path[f"{request.method} {path}"] = request.headers.get("Authorization", "")
         if path == "/v1/datasets" and request.method == "GET":
             return httpx.Response(200, json={"data": [{"id": "ds-1", "name": "NovaPay KB", "document_count": 1}]})
         if path == "/v1/datasets" and request.method == "POST":
@@ -130,11 +130,15 @@ def test_dual_key_datasets_upload_status_retrieve_and_chat_sse(tmp_path):
         assert len(client.list_conversations()) == 1
         assert client.delete_conversation("conv-1") is True
 
-    # Verify strict dual-key separation!
-    assert auth_by_path["/v1/datasets"] == "Bearer dataset-secret-111"
-    assert auth_by_path["/v1/datasets/ds-1/retrieve"] == "Bearer dataset-secret-111"
-    assert auth_by_path["/v1/chat-messages"] == "Bearer app-secret-222"
-    assert auth_by_path["/v1/conversations"] == "Bearer app-secret-222"
+    # Verify strict dual-key separation across all dataset & app endpoints!
+    assert auth_by_path["GET /v1/datasets"] == "Bearer dataset-secret-111"
+    assert auth_by_path["POST /v1/datasets"] == "Bearer dataset-secret-111"
+    assert auth_by_path["POST /v1/datasets/ds-1/document/create-by-file"] == "Bearer dataset-secret-111"
+    assert auth_by_path["GET /v1/datasets/ds-1/documents/batch-1/indexing-status"] == "Bearer dataset-secret-111"
+    assert auth_by_path["POST /v1/datasets/ds-1/retrieve"] == "Bearer dataset-secret-111"
+    assert auth_by_path["POST /v1/chat-messages"] == "Bearer app-secret-222"
+    assert auth_by_path["GET /v1/conversations"] == "Bearer app-secret-222"
+    assert auth_by_path["DELETE /v1/conversations/conv-1"] == "Bearer app-secret-222"
 
 
 def test_errors_redact_both_keys_and_validate():
@@ -143,10 +147,20 @@ def test_errors_redact_both_keys_and_validate():
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/datasets":
-            return httpx.Response(401, json={"message": f"Invalid Bearer {ds_secret}"})
+            return httpx.Response(401, json={"message": f"Invalid raw={ds_secret}"})
         if request.url.path == "/v1/chat-messages":
+            body = json.loads(request.content.decode())
+            if body.get("response_mode") == "streaming":
+                if body["query"] == "html200":
+                    return httpx.Response(200, text="<html>Login</html>", headers={"content-type": "text/html"})
+                if body["query"] == "malformed":
+                    return httpx.Response(200, text='data: {"event":"message","answer":"cut\n\n', headers={"content-type": "text/event-stream"})
+            if body["query"] == "conn_err":
+                raise httpx.ConnectError(f"Dial failed for {app_secret}")
             return httpx.Response(401, json={"message": f"Invalid Bearer {app_secret}"})
-        return httpx.Response(200, text="<html>Not JSON</html>")
+        if request.url.path == "/v1/conversations":
+            return httpx.Response(200, text="<html>Not JSON</html>", headers={"content-type": "text/html"})
+        return httpx.Response(500)
 
     with _make_client(handler, dataset_key=ds_secret, app_key=app_secret) as client:
         with pytest.raises(DifyAPIError) as e1:
@@ -156,6 +170,20 @@ def test_errors_redact_both_keys_and_validate():
         with pytest.raises(DifyAPIError) as e2:
             client.chat("hello")
         assert app_secret not in str(e2.value)
+
+        with pytest.raises(DifyAPIError) as e3:
+            client.chat("conn_err")
+        assert app_secret not in str(e3.value)
+        assert e3.value.__cause__ is None
+
+        with pytest.raises(DifyAPIError, match="JSON"):
+            client.list_conversations()
+
+        with pytest.raises(DifyAPIError, match="event-stream|SSE"):
+            client.chat_stream("html200")
+
+        with pytest.raises(DifyAPIError, match="SSE"):
+            client.chat_stream("malformed")
 
         with pytest.raises(ValueError, match="search_method"):
             client.retrieve("ds-1", "test", search_method="bogus")

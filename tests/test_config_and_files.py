@@ -62,6 +62,37 @@ def test_file_safety_guards_traversal_symlink_loop_size_and_mime(tmp_path):
     assert [p.name for p in collect_safe_files(docs, max_bytes=1024)] == ["chargeback.md"]
     assert mime_type_for(ok) == "text/markdown"
 
+    # Size limit, empty file, hidden file, disallowed extension, and escaping symlink
+    big = docs / "big.txt"
+    big.write_text("x" * 2048, encoding="utf-8")
+    with pytest.raises(UnsafePathError, match="size"):
+        resolve_safe_file(big, docs, max_bytes=1024)
+    big.unlink()
+
+    empty = docs / "empty.md"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(UnsafePathError, match="empty"):
+        resolve_safe_file(empty, docs, max_bytes=1024)
+    empty.unlink()
+
+    hidden = docs / ".secret.md"
+    hidden.write_text("hidden", encoding="utf-8")
+    with pytest.raises(UnsafePathError, match="Hidden"):
+        resolve_safe_file(hidden, docs, max_bytes=1024)
+    hidden.unlink()
+
+    bad_ext = docs / "run.bin"
+    bad_ext.write_bytes(b"\x00\x01")
+    with pytest.raises(UnsafePathError, match="extension"):
+        resolve_safe_file(bad_ext, docs, max_bytes=1024)
+    bad_ext.unlink()
+
+    escape = docs / "escape.md"
+    escape.symlink_to(outside)
+    with pytest.raises(UnsafePathError):
+        collect_safe_files(docs, max_bytes=1024)
+    escape.unlink()
+
     loop_a = docs / "a.md"
     loop_b = docs / "b.md"
     loop_a.symlink_to(loop_b)

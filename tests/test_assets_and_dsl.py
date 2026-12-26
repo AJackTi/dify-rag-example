@@ -9,10 +9,15 @@ def test_dify_chatflow_dsl_yaml_is_valid_and_secret_free():
     data = yaml.safe_load(raw)
 
     assert data["kind"] == "app"
+    assert data["version"] == "0.7.0"
     assert data["app"]["mode"] == "advanced-chat"
+    assert "conversation_variables" in data["workflow"]
     nodes = data["workflow"]["graph"]["nodes"]
     node_types = {n["data"]["type"] for n in nodes}
     assert {"start", "knowledge-retrieval", "llm", "answer"}.issubset(node_types)
+    llm_node = next(n for n in nodes if n["data"]["type"] == "llm")
+    assert llm_node["data"]["memory"]["window"]["enabled"] is True
+    assert llm_node["data"]["model"]["provider"] == "langgenius/openai/openai"
     edges = data["workflow"]["graph"]["edges"]
     node_ids = {n["id"] for n in nodes}
     assert len(edges) >= 3

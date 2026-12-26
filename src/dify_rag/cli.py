@@ -65,7 +65,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _run_demo_offline(docs_dir: Path, max_bytes: int) -> int:
     files = collect_safe_files(docs_dir, max_bytes=max_bytes)
-    with MockDifyServer() as srv:
+    with MockDifyServer(dataset_api_key="dataset-offline-key", app_api_key="app-offline-key") as srv:
         settings = Settings(
             base_url=srv.base_url,
             dataset_api_key="dataset-offline-key",

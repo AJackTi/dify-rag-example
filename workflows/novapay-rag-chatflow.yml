@@ -6,8 +6,9 @@ app:
   name: "NovaPay Knowledge RAG Chatflow"
   use_icon_as_answer_icon: false
 kind: app
-version: 0.1.5
+version: "0.7.0"
 workflow:
+  conversation_variables: []
   environment_variables: []
   features:
     retriever_resource:
@@ -20,20 +21,30 @@ workflow:
         target: knowledge-retrieval-node
         targetHandle: target
         type: custom
+        data:
+          sourceType: start
+          targetType: knowledge-retrieval
       - id: retrieval-to-llm
         source: knowledge-retrieval-node
         sourceHandle: source
         target: llm-node
         targetHandle: target
         type: custom
+        data:
+          sourceType: knowledge-retrieval
+          targetType: llm
       - id: llm-to-answer
         source: llm-node
         sourceHandle: source
         target: answer-node
         targetHandle: target
         type: custom
+        data:
+          sourceType: llm
+          targetType: answer
     nodes:
       - id: start-node
+        type: custom
         data:
           title: Start
           type: start
@@ -42,6 +53,7 @@ workflow:
           x: 80
           y: 260
       - id: knowledge-retrieval-node
+        type: custom
         data:
           title: Knowledge Retrieval
           type: knowledge-retrieval
@@ -58,6 +70,7 @@ workflow:
           x: 360
           y: 260
       - id: llm-node
+        type: custom
         data:
           title: Grounded LLM
           type: llm
@@ -66,21 +79,32 @@ workflow:
             variable_selector:
               - knowledge-retrieval-node
               - result
+          memory:
+            query_prompt_template: "{{#sys.query#}}"
+            role_prefix:
+              assistant: ""
+              user: ""
+            window:
+              enabled: true
+              size: 10
           model:
             completion_params:
               temperature: 0.1
             mode: chat
             name: gpt-4o-mini
-            provider: openai
+            provider: langgenius/openai/openai
           prompt_template:
             - role: system
               text: "Answer strictly from {{#context#}}. Cite the exact policy or code ID. If the context does not contain the answer, say so clearly."
             - role: user
               text: "{{#sys.query#}}"
+          vision:
+            enabled: false
         position:
           x: 680
           y: 260
       - id: answer-node
+        type: custom
         data:
           title: Answer
           type: answer
